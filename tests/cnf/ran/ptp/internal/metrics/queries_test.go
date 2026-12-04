@@ -9,6 +9,21 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestInterfaceRoleQueryOmitsUnsetInterface(t *testing.T) {
+	t.Parallel()
+
+	query := InterfaceRoleQuery{
+		Node:    Equals("helix103.example.com"),
+		Process: Equals(ProcessPTP4L),
+	}
+	metricQuery := query.ToMetricQuery()
+
+	assert.Equal(t, MetricInterfaceRole, metricQuery.Metric)
+	assert.True(t, metricQuery.Labels[KeyInterface].IsZero())
+	assert.Equal(t, `="helix103.example.com"`, metricQuery.Labels[KeyNode].String())
+	assert.Equal(t, `="ptp4l"`, metricQuery.Labels[KeyProcess].String())
+}
+
 func TestClockStateQueryInterfaceLabel(t *testing.T) {
 	testCases := []struct {
 		name     string

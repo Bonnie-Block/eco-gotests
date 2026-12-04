@@ -56,3 +56,28 @@ phc2sys[1.1]: [ptp4l.1.config:6] phc offset summary: cnt=10, min=-3, max=2, avg=
 	assert.Positive(t, result.PTP4L.Stats.SampleCount)
 	assert.Positive(t, result.PHC2SYS.Stats.SampleCount)
 }
+
+func TestAnalyzeFromFileWithoutRequiringPTP4LSamples(t *testing.T) {
+	t.Parallel()
+
+	const log = `ptp4l[1.0]: [ptp4l.0.config] CLOCK_CLASS_CHANGE 6
+phc2sys[1.1]: [ptp4l.0.config] CLOCK_REALTIME phc offset         5 s2 freq   -100 delay      0
+phc2sys[1.2]: [ptp4l.0.config] CLOCK_REALTIME phc offset        -3 s2 freq   -100 delay      0
+`
+
+	tempFile := t.TempDir() + "/daemon.log"
+	require.NoError(t, os.WriteFile(tempFile, []byte(log), 0o600))
+
+	requiredResult, err := AnalyzeFromFile(tempFile, 100)
+	require.NoError(t, err)
+	assert.False(t, requiredResult.Passed, requiredResult.DiagnosticMessage())
+	assert.Contains(t, requiredResult.Details, "no ptp4l delay logs parsed")
+	assert.Zero(t, requiredResult.PTP4L.Stats.SampleCount)
+	assert.Positive(t, requiredResult.PHC2SYS.Stats.SampleCount)
+
+	optionalResult, err := AnalyzeFromFile(tempFile, 100, WithoutRequiringPTP4LSamples())
+	require.NoError(t, err)
+	assert.True(t, optionalResult.Passed, optionalResult.DiagnosticMessage())
+	assert.Zero(t, optionalResult.PTP4L.Stats.SampleCount)
+	assert.Positive(t, optionalResult.PHC2SYS.Stats.SampleCount)
+}

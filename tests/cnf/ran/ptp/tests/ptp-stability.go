@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -77,7 +78,9 @@ var _ = Describe("PTP Stability", Label(tsparams.LabelStability), func() {
 		Expect(err).ToNot(HaveOccurred(), "Failed to assert clock state is locked")
 	})
 
-	// 38228 - Measure the PTP Slave Clock Stability leveraging the PTP offset communicated in ptp4l logs
+	// 38228 - Measure the PTP Slave Clock Stability leveraging the PTP offset communicated in ptp4l logs.
+	// On grandmaster-only nodes with no follower/slave interfaces, ptp4l never emits slave-style offset/delay
+	// lines, so ptp4l process and sample checks are skipped while phc2sys stability is still validated.
 	It("validates PTP stability and offset behavior over configured duration", reportxml.ID("38228"), func() {
 		testRanAtLeastOnce := false
 
@@ -95,6 +98,12 @@ var _ = Describe("PTP Stability", Label(tsparams.LabelStability), func() {
 
 			testRanAtLeastOnce = true
 
+			By("checking whether node " + nodeInfo.Name + " has a ptp4l follower/slave interface")
+
+			hasFollower, err := nodeHasFollowerInterface(prometheusAPI, nodeInfo)
+			Expect(err).ToNot(HaveOccurred(),
+				"Failed to determine whether node %s has a follower interface", nodeInfo.Name)
+
 			// The analysis needs per-sample offset logs. With log reduction enabled the daemon only logs
 			// summaries, which hide servo state changes, so log reduction is turned off for the test and
 			// the original PtpConfigs are restored in AfterEach.
@@ -103,17 +112,26 @@ var _ = Describe("PTP Stability", Label(tsparams.LabelStability), func() {
 			err = setLogReduceValForNode(prometheusAPI, RANConfig.Spoke1APIClient, nodeInfo.Name, "false")
 			Expect(err).ToNot(HaveOccurred(), "Failed to disable log reduction on node %s", nodeInfo.Name)
 
-			By("asserting ptp4l and phc2sys processes are up on node " + nodeInfo.Name)
-			ptp4lProcessStatusQuery := metrics.ProcessStatusQuery{
-				Node:    metrics.Equals(nodeInfo.Name),
-				Process: metrics.Equals(metrics.ProcessPTP4L),
+			if hasFollower {
+				By("asserting ptp4l process is up on node " + nodeInfo.Name)
+
+				ptp4lProcessStatusQuery := metrics.ProcessStatusQuery{
+					Node:    metrics.Equals(nodeInfo.Name),
+					Process: metrics.Equals(metrics.ProcessPTP4L),
+				}
+				err = metrics.AssertQuery(context.TODO(), prometheusAPI, ptp4lProcessStatusQuery, metrics.ProcessStatusUp,
+					metrics.AssertWithTimeout(5*time.Minute))
+				Expect(err).ToNot(HaveOccurred(),
+					"Failed to assert ptp4l process status is UP on node %s", nodeInfo.Name)
+			} else {
+				By("skipping ptp4l process check on node " + nodeInfo.Name +
+					" because no follower/slave interface is configured")
 			}
-			err = metrics.AssertQuery(context.TODO(), prometheusAPI, ptp4lProcessStatusQuery, metrics.ProcessStatusUp,
-				metrics.AssertWithTimeout(5*time.Minute))
-			Expect(err).ToNot(HaveOccurred(), "Failed to assert ptp4l process status is UP on node %s", nodeInfo.Name)
 
 			// A single query may succeed if either process is missing from metrics, so we use a separate
-			// query for each to guarantee both exist and are up.
+			// query for each to guarantee both exist and are up when applicable.
+			By("asserting phc2sys process is up on node " + nodeInfo.Name)
+
 			phc2sysProcessStatusQuery := metrics.ProcessStatusQuery{
 				Node:    metrics.Equals(nodeInfo.Name),
 				Process: metrics.Equals(metrics.ProcessPHC2SYS),
@@ -136,11 +154,17 @@ var _ = Describe("PTP Stability", Label(tsparams.LabelStability), func() {
 
 			By("analyzing collected daemon logs for node " + nodeInfo.Name)
 
+			var analyzeOptions []stability.AnalyzeOption
+			if !hasFollower {
+				analyzeOptions = append(analyzeOptions, stability.WithoutRequiringPTP4LSamples())
+			}
+
 			analysisResult, err := stability.AnalyzeFromFile(
-				collectionResult.TempFilePath, RANConfig.PtpStabilityThreshold)
+				collectionResult.TempFilePath, RANConfig.PtpStabilityThreshold, analyzeOptions...)
 			Expect(err).ToNot(HaveOccurred(), "Failed to analyze daemon logs for node %s", nodeInfo.Name)
 
 			AddReportEntry("ptp_stability_analysis_"+nodeInfo.Name, analysisResult.DiagnosticMessage())
+			AddReportEntry("ptp_stability_has_follower_"+nodeInfo.Name, hasFollower)
 
 			Expect(analysisResult.Passed).To(BeTrue(), analysisResult.DiagnosticMessage())
 		}
@@ -150,3 +174,26 @@ var _ = Describe("PTP Stability", Label(tsparams.LabelStability), func() {
 		}
 	})
 })
+
+// nodeHasFollowerInterface reports whether the node should run ptp4l slave-stability checks. It prefers live
+// openshift_ptp_interface_role samples. If those samples are missing, it falls back to configured client/slave
+// interfaces from PtpConfig so a metrics gap cannot silently disable OCP-38228 coverage.
+func nodeHasFollowerInterface(prometheusAPI prometheusv1.API, nodeInfo *profiles.NodeInfo) (bool, error) {
+	hasFollower, err := metrics.HasFollowerInterface(context.TODO(), prometheusAPI, nodeInfo.Name)
+	if err == nil {
+		return hasFollower, nil
+	}
+
+	if !errors.Is(err, metrics.ErrNoInterfaceRoleSamples) {
+		return false, err
+	}
+
+	clientInterfaces := nodeInfo.GetInterfacesByClockType(profiles.ClockTypeClient)
+	hasFollower = len(clientInterfaces) > 0
+
+	By(fmt.Sprintf(
+		"no ptp4l interface role samples on node %s; falling back to PtpConfig client interfaces (count=%d, hasFollower=%t)",
+		nodeInfo.Name, len(clientInterfaces), hasFollower))
+
+	return hasFollower, nil
+}

@@ -200,11 +200,44 @@ type AnalysisResult struct {
 	// ParseWarnings is a list of warnings that occurred during parsing. These are warnings where the log lines
 	// could not be parsed into log entries.
 	ParseWarnings []string
+
+	requirePTP4LSamples bool
+}
+
+// analyzeOptions configures AnalyzeFromFile behavior.
+type analyzeOptions struct {
+	requirePTP4LSamples bool
+}
+
+// newAnalyzeOptions returns analyze options with defaults that match historical OCP-38228 behavior.
+func newAnalyzeOptions() *analyzeOptions {
+	return &analyzeOptions{
+		requirePTP4LSamples: true,
+	}
+}
+
+// AnalyzeOption configures AnalyzeFromFile.
+type AnalyzeOption func(*analyzeOptions)
+
+// WithoutRequiringPTP4LSamples skips the hard failure when no ptp4l delay logs are present. Use this for
+// grandmaster-only topologies that have no follower/slave interfaces and therefore never emit slave-style ptp4l offset
+// lines.
+func WithoutRequiringPTP4LSamples() AnalyzeOption {
+	return func(options *analyzeOptions) {
+		options.requirePTP4LSamples = false
+	}
 }
 
 // AnalyzeFromFile performs a single-pass streaming analysis of the daemon log file at filePath. It reads the file line
 // by line to keep memory bounded regardless of file size.
-func AnalyzeFromFile(filePath string, thresholdAbsoluteNanoseconds int64) (AnalysisResult, error) {
+func AnalyzeFromFile(
+	filePath string, thresholdAbsoluteNanoseconds int64, options ...AnalyzeOption,
+) (AnalysisResult, error) {
+	analyzeConfig := newAnalyzeOptions()
+	for _, option := range options {
+		option(analyzeConfig)
+	}
+
 	file, err := os.Open(filePath)
 	if err != nil {
 		return AnalysisResult{}, fmt.Errorf("failed to open log file %s: %w", filePath, err)
@@ -226,6 +259,7 @@ func AnalyzeFromFile(filePath string, thresholdAbsoluteNanoseconds int64) (Analy
 			pattern:   phc2sysPattern,
 			threshold: thresholdAbsoluteNanoseconds,
 		},
+		requirePTP4LSamples: analyzeConfig.requirePTP4LSamples,
 	}
 
 	scanner := bufio.NewScanner(file)
@@ -321,7 +355,7 @@ func (a AnalysisResult) DiagnosticMessage() string {
 func buildFailureDetails(result AnalysisResult) []string {
 	var details []string
 
-	if result.PTP4L.Stats.SampleCount == 0 {
+	if result.requirePTP4LSamples && result.PTP4L.Stats.SampleCount == 0 {
 		details = append(details, "no ptp4l delay logs parsed")
 	}
 
